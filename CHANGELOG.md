@@ -8,6 +8,12 @@ versioned on its own ([Semantic Versioning](https://semver.org/)) and released w
 
 ### Fixed
 
+- cellqc 0.0.6: a library whose ambient method failed is described as holding the uncorrected Cell Ranger
+  counts. CellQC falls back to them when SoupX fails (`qc_status.csv`: `ambient`, `fallback`), but
+  `counts_layer` in the result and the checkpoint still said "ambient-corrected integer UMI counts from CellQC
+  (soupx)", and `ambient.applied` still said `soupx`. Both now follow what each library got:
+  `ambient.applied` is `none` when every library fell back, and `ambient.fallback` names each library that did,
+  with the reason (also in the checkpoint's `uns["cellqc"]["ambient_fallback"]`).
 - retigene-rag 0.0.2: the two readings of a gene are paired by sentence number. When one batch of one
   reading had no readable reply, that reading used to be shorter than the other, and the merge by position
   compared the wrong sentences or stopped with an index error. A sentence only one reading has is kept
