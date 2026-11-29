@@ -8,6 +8,8 @@ versioned on its own ([Semantic Versioning](https://semver.org/)) and released w
 
 ### Fixed
 
+- retigene-rag 0.0.6: `HSF` is not taken as a gene. It is the Human Splicing Finder in these papers, and HGNC
+  lists it as an alias of IL6, which had one sentence from it (PMID 23418007).
 - retigene-rag 0.0.5: a Roman numeral is never taken as a previous symbol or an alias of a gene
   (RCHENLAB/AiScientist #152, item 4). HGNC lists 21 such names (`II`: GCNT2, `CI`: NDUFB6, `VIII`: COX8A).
   The scan used to file "patient II-2" and "COX II" under GCNT2, which had 19 sentences in the held-out sheet
@@ -36,6 +38,13 @@ versioned on its own ([Semantic Versioning](https://semver.org/)) and released w
 
 ### Changed
 
+- retigene-rag 0.0.6: a sentence is filed under a neighbour's gene only when it names no gene itself
+  (RCHENLAB/AiScientist #152, item 4). Every sentence used to take the genes of the sentence before and
+  after it, so a sentence about RAX2 was also filed under RAX. In 8 runs of 0.0.2 on RetiGene, 160 to 162 of
+  331 genes were never named in their own quotes. A sentence that names no gene keeps its neighbours' genes
+  ("This results in haploinsufficiency.", or "Frizzled-4" for FZD4). A name that is no single gene in HGNC
+  does not count as naming one. The rules digest holds a scan revision, so a kept curation is made again.
+  The grading rules are unchanged (revision 17).
 - retigene-rag 0.0.5: every curation reads the four phrases of the reworded question ("one copy is lost",
   "loss of one copy", "single functional copy", "heterozygous loss") with the dosage wording, whatever
   terms the caller gives. With "haploinsufficien" alone, 7 of the 100 held-out genes were never read. On
