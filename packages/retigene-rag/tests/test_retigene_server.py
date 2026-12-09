@@ -72,8 +72,8 @@ def test_agent_flow(env, tmp_path):
             near = await c.call_tool("search_passages", {"query": "filler passage imaging", "top_k": 2})
             assert len(near.structured_content["passages"]) == 2
             gated = await c.call_tool("search_passages", {"query": "eye disease", "terms": ["haploinsufficien"]})
-            assert gated.structured_content["passages_with_terms"] == 8
-            assert all(int(p["pmid"]) < 200 for p in gated.structured_content["passages"])
+            assert gated.structured_content["terms"] == {"haploinsufficien": 8}  # the hyphen and the ligature too
+            assert all(int(p["pmid"]) < 200 for p in gated.structured_content["passages"])  # the term lifts them
             p = (await c.call_tool("read_passage", {"pmid": "104", "chunk": 0})).structured_content
             assert p["title"] == "Paper 104" and p["doi"] == "10.1/104"
             assert (await c.call_tool("list_curations", {})).structured_content["curations"][0]["curation_id"] == cid

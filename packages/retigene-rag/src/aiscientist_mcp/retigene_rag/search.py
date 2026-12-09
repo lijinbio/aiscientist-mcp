@@ -1,10 +1,10 @@
-"""The search tools: keyword search over every sentence, embedding search over passages, a passage by id.
+"""The search tools: keyword search over every sentence, passage search by meaning and words, a passage by id.
 
 Keyword search is the main tool. A question that asks for every gene with a property is answered by the
 sentences that use the property's words, and those sentences sit in passages about many other topics.
 On the RetiGene corpus, the sentences that say "haploinsufficien" name all 15 genes of the curator
 reference, while the top 1,000 passages by chunk embedding hold 1-4 of them: a passage's vector is its
-topic, and the claim is a side remark. Embedding search suits a question about one topic.
+topic, and the claim is a side remark. Passage search (``rank.py``) suits a question about one topic.
 
 Keywords match the folded text: lowercase, PDF ligatures as letters, spaces and hyphens removed, so
 "loss of function" finds "loss-of-function" and "haploinsufficien" finds "haploinsuf- ficiency".
@@ -154,40 +154,41 @@ def load_vectors(path: Path, n: int):
     return vecs
 
 
-def embedding_search(c: Corpus, vectors, embed, query: str, terms: list[str] | None = None, top_k: int = 5,
-                     manifest: dict | None = None, own: dict[int, str] | None = None) -> dict:  # fmt: skip
-    """The ``top_k`` passages nearest ``query`` by cosine, as written, with PMID, page and title. With
-    ``terms``, only passages that hold one of them (folded, as in keyword search) are ranked. With ``own``
-    (a gene's passages, see ``gene_passages``), those are ranked first and the rest of the corpus fills what
-    is left; each passage then says which it is in ``scope``."""
+def passage_search(c: Corpus, vectors, embed, query: str, terms: list[str] | None = None, top_k: int = 5,
+                   manifest: dict | None = None, own: dict[int, str] | None = None, words=None,
+                   known: frozenset[str] | None = None) -> dict:  # fmt: skip
+    """The ``top_k`` best passages for ``query``, as written, with PMID, page and title, ranked by meaning and
+    words (``rank.rank``: the embedding, the query's own words and ``terms``), at most three from one paper.
+    With ``own`` (a gene's passages, see ``gene_passages``), those are ranked first and the rest of the corpus
+    fills what is left; each passage then says which it is in ``scope``. ``words``: the passages'
+    ``rank.WordIndex`` (built here when None)."""
     import numpy as np
 
-    ts = [t for t in dict.fromkeys(fold(t) for t in terms or []) if t]
-    if any(len(t) < MIN_TERM for t in ts):
-        raise ValueError(f"terms need at least {MIN_TERM} letters")
+    from .corpus import parse_terms
+    from .rank import WordIndex, per_paper, query_terms, rank
+
+    words = words if words is not None else WordIndex(p["text"] for p in c.passages)
+    asked = query_terms(query, known)
+    have = {t.text.lower() for t in asked}
+    given = [t for t in parse_terms(terms or [], "terms", known) if t.text.lower() not in have]
     q = np.asarray(embed([query]))[0]
-    scores = np.asarray(vectors @ q)
-    pool = None
-    if ts:
-        pool = sorted({i for i, _, _, f in c.sentences if any(t in f for t in ts)})
-        if not pool:
-            return {"query": query, "terms": ts, "passages_with_terms": 0, "passages": []}
-        order = sorted(pool, key=lambda i: -scores[i])
-    else:
-        order = [int(x) for x in np.argsort(-scores, kind="stable")]
-    if own is not None:  # the gene's passages first, each part in its own cosine order
-        order = [i for i in order if i in own] + [i for i in order if i not in own]
+    cos = np.asarray(vectors @ q)
+    if own is None:
+        order = rank(cos, words, asked + given)
+    else:  # the gene's passages first, each part ranked on its own
+        mine = set(own)
+        order = rank(cos, words, asked + given, mine) + rank(cos, words, asked + given, set(range(words.n)) - mine)
     out = []
-    for i in order[: max(1, min(int(top_k), 10))]:
+    for i in per_paper(order, lambda i: c.passages[i]["pmid"], max(1, min(int(top_k), 10))):
         p, m = c.passages[i], (manifest or {}).get(c.passages[i]["pmid"], {})
         out.append({"pmid": p["pmid"], "chunk": p["chunk"], "page": p["page"], "title": m.get("title", ""),
-                    "cosine": round(float(scores[i]), 4), "text": p["text"]}
+                    "cosine": round(float(cos[i]), 4), "text": p["text"]}
                    | ({"scope": own.get(i, "rest of the corpus")} if own is not None else {}))  # fmt: skip
     res = {"query": query, "passages": out}
-    if ts:
-        res |= {"terms": ts, "passages_with_terms": len(pool)}
+    if given:
+        res["terms"] = {t.text: len(words.counts(t)) for t in given}  # term -> passages that hold it
     if own is not None:
-        res |= {"gene_passages": len(own) if pool is None else len(set(pool) & set(own)),
+        res |= {"gene_passages": len(own),
                 "from_rest_of_corpus": sum(1 for r in out if r["scope"] == "rest of the corpus")}  # fmt: skip
     return res
 

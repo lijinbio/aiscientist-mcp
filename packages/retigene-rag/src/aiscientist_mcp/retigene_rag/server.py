@@ -15,6 +15,7 @@ import contextlib
 import functools
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 from aiscientist_mcp.common import jobs
@@ -65,11 +66,11 @@ server = make_server(
     "discarded, or its claim is contested or not stated in its paper): pass it on. "
     "get_evidence gives a gene's sentences; write_report writes both tables as Markdown. "
     "submit_curation(estimate_only=true) gives the calls, tokens and cost before anything runs.\n"
-    "- For a question about one gene, disease or method: search_passages (by meaning; with terms, only "
-    "passages that hold them are ranked), then read_passage for context; search_sentences for exact names.\n"
+    "- For a question about one gene, disease or method: search_passages (by meaning and words; terms add "
+    "words to weigh), then read_passage for context; search_sentences for exact names.\n"
     "The answers to a list question are often side remarks in papers about other genes, which only exact "
     "words find: the sentences that say 'haploinsufficien' name all 15 genes of the curator reference, while "
-    "search_passages finds 1-4 of them in its top 1,000. The curation's rules are those for "
+    "the 10 passages of search_passages name 2-3 of them. The curation's rules are those for "
     "haploinsufficiency; for another property, read the sentences with search_sentences and read_passage.",
 )
 
@@ -119,6 +120,32 @@ def _manifest(path: str, fingerprint: str):
     from .corpus import read_manifest
 
     return read_manifest(path)
+
+
+@functools.lru_cache(maxsize=1)
+def _words(chunks: str, fingerprint: str):
+    """The passages' word index for search_passages (``rank.WordIndex``), kept while the server runs."""
+    from .rank import WordIndex
+
+    _, c = _search_corpus(Settings.from_env())
+    return WordIndex(p["text"] for p in c.passages)
+
+
+@functools.lru_cache(maxsize=2)
+def _known_at(path: str, stamp: tuple):
+    from .corpus import known_gene_symbols
+
+    return known_gene_symbols(Path(path))
+
+
+def _known(cfg):
+    """HGNC symbols (approved, previous, aliases) that make a capitalised word of a query a gene; None
+    without a table, and every word written like a symbol is then taken for one."""
+    for p in (cfg.index.root / "hgnc_complete_set.txt", cfg.index.hgnc_fallback):
+        if p.is_file() and p.stat().st_size:
+            st = p.stat()
+            return _known_at(str(p), (st.st_size, st.st_mtime_ns))
+    return None
 
 
 def _index(cfg):
@@ -667,15 +694,16 @@ def search_sentences(terms: list[str], gene: str = "", limit: int = 40, offset: 
 
 @tool(server)
 def search_passages(query: str, terms: list[str] | None = None, top_k: int = 5, gene: str = "") -> dict[str, Any]:
-    """Search by meaning (chunk co-embedding, PubMedBERT): the passages (about 300 words each) nearest the query,
-    as written, with PMID, page, title and cosine. With `terms`, only passages holding one of them are ranked
-    (keywords and embedding together). It ranks passages by their main topic, so it suits a question about one
-    gene, disease or method, and misses claims made in passing: for every gene with a property, use
-    search_sentences and submit_curation. At most 10. gene: for a question about one gene; its passages are
-    ranked first (those of its RetiGene key papers, and those that name it by symbol or HGNC alias) and the rest
-    of the corpus fills what is left. Each passage's `scope` says which it is, and `gene_facts` is RetiGene's
-    record of the gene."""
-    from .search import embedding_search, gene_passages, load_vectors
+    """Search passages (about 300 words each) by meaning and words: the chunk co-embedding (PubMedBERT), the
+    query's own words and `terms` (words or phrases to weigh, such as a disease name or 'loss of function';
+    `terms` maps each to the number of passages that hold it), merged, at most 3 passages from one paper, at
+    most 10 in all, as written, with PMID, page, title and cosine. A gene the query names puts the passages
+    that name it first. It suits a question about one gene, disease or method, and misses claims made in
+    passing: for every gene with a property, use search_sentences and submit_curation. gene: for a question
+    about one gene; its passages are ranked first (those of its RetiGene key papers, and those that name it by
+    symbol or HGNC alias) and the rest of the corpus fills what is left. Each passage's `scope` says which it
+    is, and `gene_facts` is RetiGene's record of the gene."""
+    from .search import gene_passages, load_vectors, passage_search
 
     cfg = Settings.from_env()
     with _call():
@@ -683,12 +711,13 @@ def search_passages(query: str, terms: list[str] | None = None, top_k: int = 5, 
         vectors = load_vectors(index.vectors, len(c.passages))
         embed = _embedder(cfg.embedding_model, int(vectors.shape[1]))
         manifest = _manifest(str(index.manifest), index.fingerprint())
+        words, known = _words(str(index.chunks), index.fingerprint()), _known(cfg)
         q = " ".join(str(query).split())[:2000]
         if not str(gene or "").strip():
-            return embedding_search(c, vectors, embed, q, _strings(terms, 20), top_k, manifest)
+            return passage_search(c, vectors, embed, q, _strings(terms, 20), top_k, manifest, None, words, known)
         scope = _gene_scope(cfg, gene)
         own = gene_passages(c, scope["pmids"], scope["names"])
-        out = embedding_search(c, vectors, embed, q, _strings(terms, 20), top_k, manifest, own)
+        out = passage_search(c, vectors, embed, q, _strings(terms, 20), top_k, manifest, own, words, known)
         return (
             out
             | {"gene": _symbol(gene), "gene_names": scope["names"]}
