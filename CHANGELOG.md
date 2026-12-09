@@ -55,6 +55,29 @@ versioned on its own ([Semantic Versioning](https://semver.org/)) and released w
 - A README catalog grouped by category, generated with `servers.json` by `index_servers.py`
   (`--check` in CI).
 
+## retigene-rag 0.0.12 - Unreleased
+
+### Changed
+
+- retigene-rag 0.0.12: `search_passages` ranks by meaning and words, at most 3 passages from one paper
+  (`rank.py`). It used to rank by the chunk embedding's cosine alone, with `terms` as a filter. Now the
+  cosine ranking, BM25 over the query's own words and BM25 over `terms` are merged by reciprocal rank, three
+  merged passages for each one of the cosine's own, and passages that name a gene the query names come first:
+  the ranking of the literature server's `search_corpus`. `terms` are words to weigh, no longer a filter, and
+  may be shorter than 4 letters; the result maps each to the passages that hold it (`passages_with_terms` is
+  gone). `gene` still puts the gene's own passages first, each part ranked this way. Compared on the lab's
+  index (RCHENLAB/AiScientist #152 item 7: 32 graded questions and the 24 reference genes, ten passages
+  each), answering passages per gene question 1.94 to 3.81, per concept question 1.50 to 2.19, and an
+  evidence passage of 24 of the 24 reference genes where the cosine ranking found 8. The word index is
+  built in each call: a first call in a fresh process took 8.0 s on a laptop, the cosine ranking (0.0.10)
+  6.3 s.
+
+### Fixed
+
+- retigene-rag 0.0.12: folding a text (NFKC, soft hyphens, Unicode dashes) is about 4 times faster: the dashes
+  are replaced by a regular expression instead of `str.translate`, with the same result on every passage and
+  sentence of the lab's index. Loading the 426,706 sentences folds each one.
+
 ## retigene-rag 0.0.11 - Unreleased
 
 ### Added

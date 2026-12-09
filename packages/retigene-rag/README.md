@@ -15,7 +15,7 @@ each edge with its sentences.
 | `get_gene` | `gene`, `inheritance`, `phenotypes` | the gene's records in the gene table: status, inheritance, phenotype categories each with its inheritance, functional categories, OMIM and Orphanet diseases, expression, key papers and whether the corpus holds them; `found: false` when RetiGene does not list it. `gene` may be an HGNC previous symbol or alias. With `inheritance` or `phenotypes`, `check` says which of them the established record holds |
 | `find_genes` | `phenotypes`, `inheritance`, `functions`, `status`, `gene_class`, `cell_type`, `cell_group`, `tissue_expression`, `variant_spectrum`, `disease`, `group_by`, `limit` | every gene that meets all the conditions, with the count; with `group_by`, the count per value of one field |
 | `search_sentences` | `terms`, `gene`, `limit`, `offset`, `aliases` | every sentence that holds a term, as `PMID p c: sentence` lines, paged; case, spaces, hyphens and PDF ligatures ignored. With `gene`, only sentences that name it (`aliases`: also by its other HGNC names), and `gene_facts` |
-| `search_passages` | `query`, `terms`, `top_k`, `gene` | the passages nearest the query by chunk co-embedding (PubMedBERT); with `terms`, only passages that hold one are ranked. With `gene`, the gene's own passages first, each with its `scope`, and `gene_facts` |
+| `search_passages` | `query`, `terms`, `top_k`, `gene` | the best passages for the query by meaning and words (below), at most 3 from one paper; `terms` are words to weigh, and `terms` in the result says how many passages hold each. With `gene`, the gene's own passages first, each with its `scope`, and `gene_facts` |
 | `read_passage` | `pmid`, `chunk` | the whole passage with its citation, title and DOI |
 | `submit_curation` | `question`, `terms`, `estimate_only`, `max_cost_usd`, `rerun` | `curation_id`, `state`; when COMPLETED the A and B genes and the run's time, calls, tokens and cost. `estimate_only`: genes, calls, tokens and cost, no model call |
 | `curation_status` | `curation_id` | `state`, model calls so far; when COMPLETED as above |
@@ -49,7 +49,7 @@ starts, not a filter: in the corpus, the statements about a gene are often in pa
   release, and each record's status, inheritance, phenotype categories with their inheritance, and functional
   categories. `found: false` says RetiGene does not list the gene.
 - *The gene's passages first.* `search_passages(gene=...)` ranks the gene's own passages before the rest of
-  the corpus, each part by cosine: the passages of its key papers (`scope` `key paper`) and the passages with
+  the corpus, each part on its own: the passages of its key papers (`scope` `key paper`) and the passages with
   a sentence that names it by symbol or by another HGNC name (`names the gene`). The rest of the corpus fills
   what is left of `top_k` (`rest of the corpus`). `search_sentences(gene=..., aliases=true)` counts those
   other names too; they are previous symbols and aliases of four characters or more that belong to this gene
@@ -241,6 +241,35 @@ cost is the platform's own figure.
 
 Install the `embed` extra (`sentence-transformers`, with torch) for `search_passages`. The image holds the
 query model at the revision that made the chunk vectors.
+
+## How search_passages ranks
+
+Three rankings of the passages (`rank.py`): the chunk co-embedding (cosine to the query, PubMedBERT), BM25
+over the query's own words, and BM25 over `terms`, kept apart so the caller's topic words cannot drown the
+query's own. They are merged by reciprocal rank, and the merged list gives three passages for each one the
+cosine's own ranking gives, so the embedding's best stay near the top. Passages that name a gene the query
+names come first; with `gene`, the gene's own passages do. At most 3 passages come from one paper. This is
+the ranking of the literature server's `search_corpus`.
+
+Measured on the lab's index (39,563 passages) with the 32 graded questions of RCHENLAB/AiScientist #66 and
+the 24 genes of the haploinsufficiency reference, ten passages per question, the terms a Claude agent wrote
+for each question (RCHENLAB/AiScientist #152, item 7; 2026-12-08):
+
+| Ranking | Gene facts (16): answering passages | Concepts (16): answering passages | "Is X haploinsufficient?" (24): an evidence passage |
+| --- | --- | --- | --- |
+| cosine, as up to 0.0.11 | 1.94 | 1.50 | 8 |
+| cosine, the gene's passages first (with `gene`) | 3.06 | 1.50 | 15 |
+| meaning and words (0.0.12) | 3.81 | 2.19 | 24 |
+
+Better than the cosine ranking on 36 of the 56 questions and worse on 2 (one answering passage fewer on a gene
+question, two on a concept question). It answers a question about one gene, disease or method; a list
+question ("every gene with property P") stays with `search_sentences`: the 396 sentences that say
+"haploinsufficien" name all 15 A genes of the reference with dosage wording, while the 10 passages of
+`search_passages` for the list question name 2-3 of them (the cosine ranking: at most 1 in its first 200).
+
+The word index is built in each process, from the passages already loaded: a first call in a fresh process
+took 8.0-8.1 s on a laptop where the cosine ranking (0.0.10) took 6.1-6.8 s, and a later call 0.8-1.2 s where
+it took 0.5-0.7 s (the query model's load left out, the same for both).
 
 ## The 15-gene test
 
