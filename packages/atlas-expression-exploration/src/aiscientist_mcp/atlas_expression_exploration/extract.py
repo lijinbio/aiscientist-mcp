@@ -16,6 +16,7 @@ def main():
     ap.add_argument("--class-order", required=True)
     ap.add_argument("--target-sum", type=float, default=1e4)
     ap.add_argument("--min-cells-donor", type=int, default=10)
+    ap.add_argument("--figures-only", action="store_true")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, stream=sys.stderr)
 
@@ -23,7 +24,7 @@ def main():
         from . import core
 
         core.extract(a.h5ad, a.genes.split(","), a.outdir, a.obs_cols, a.class_order, a.target_sum,
-                     a.min_cells_donor)  # fmt: skip
+                     a.min_cells_donor, figures_only=a.figures_only)  # fmt: skip
 
     record_done(a.outdir, work)
 

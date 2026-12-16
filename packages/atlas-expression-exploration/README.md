@@ -1,31 +1,57 @@
-# atlas-expression-exploration
+# Atlas expression exploration
 
-Where is a gene expressed across the annotated cell types of a single-cell atlas?
+Request arbitrary gene symbols from an annotated single-cell atlas. The server reads the requested genes in one pass through a cell-oriented count matrix. Full-transcriptome library sizes determine normalization, and every cell contributes to the expression summaries. The server uses the atlas embedding for UMAP figures. No precomputed expression index or fixed panel is required.
 
-1. Resolve the gene names.
-2. Stream the full atlas raw counts in row chunks, retaining only query genes; full-transcriptome library totals still determine CP10k.
-3. Keep the query genes and write `query.h5ad` plus donor-aware summary tables at major-class,
-   cell-type and region-by-class resolution.
-4. Make scanpy dot, violin and UMAP feature plots and a Markdown report.
+## Request figures
 
-| Tool | Arguments | Returns |
+Call `submit_query` with the following arguments, then pass the returned `query_id` to `query_status` until its state is `COMPLETED`. The completed status contains `files` with the PNG paths and `skipped` with reasons for any omitted dot plots.
+
+```json
+{"genes":"RHO,LRAT,CRALBP","figures_only":true}
+```
+
+This mode produces class and cell-type dot plots where the grouping is informative, a violin plot and a UMAP image. A single resolved marker produces aligned class and expression maps when class labels exist. A new panel on a row-oriented atlas triggers another count scan. An identical completed request reuses its outputs. Set `rerun` to `true` to recompute it. Figure-only requests have their own query IDs and outputs.
+
+For a per-cell `query.h5ad`, donor-aware tables, PDF exports or a report, omit `figures_only` or set it to `false`. Once completed, a full query supports the following tools.
+
+| Tool | Arguments | Result |
 | --- | --- | --- |
-| `resolve_genes` | `genes`, `atlas` | `resolution` (exact, case-insensitive, HGNC approved/previous/alias/ID) |
-| `submit_query` | `genes`, `atlas`, `rerun` | `query_id`, `state`, `job_id`, `resolution`; returns at once |
-| `query_status` | `query_id` | `state`, `job_id`, `note`, `elapsed_s` |
-| `get_summary` | `query_id`, `level` (`majorclass`, `celltype`, `region_class`; default `majorclass`), `gene`, `top` | `rows` ranked by pseudobulk CP10k, `table` |
-| `plot_dotplot` / `plot_violin` / `plot_featureplot` | `query_id` (`groupby` for violin) | `files` (PDF + PNG); `skipped` names a dot plot left out |
-| `write_report` | `query_id` | `file`, `markdown` |
-| `list_queries` | none | `queries` |
+| `resolve_genes` | `genes`, optional `atlas` | `resolution` with atlas matches and unresolved names |
+| `submit_query` | `genes`, optional `atlas`, `rerun`, `figures_only` | `query_id`, `state`, `job_id`, `resolution` for submitted jobs. An entirely unresolved panel returns `UNRESOLVED` and the resolution records. |
+| `query_status` | `query_id` | Job state and available timing or error details. Completed figure-only jobs also return PNG paths. |
+| `get_summary` | `query_id`, optional `level`, `gene`, `top` | Table path and top rows ranked by pseudobulk CP10k. Levels are `majorclass` (default), `celltype` and `region_class`. |
+| `plot_dotplot` | `query_id` | PNG and PDF paths plus any skipped grouping |
+| `plot_violin` | `query_id`, optional `groupby` | PNG and PDF paths. Defaults to class, or cell type when the atlas has no class column. |
+| `plot_featureplot` | `query_id`, optional `gene` | PNG and PDF paths. Omit `gene` for the query panel, or choose one resolved atlas symbol for a single-marker view. |
+| `write_report` | `query_id` | `file` and `markdown` with donor support and available figures |
+| `list_queries` | none | Query IDs, genes and job states |
+
+## Read the figures
+
+- Dot area represents the percentage of cells with positive expression. Color represents mean log-normalized expression across all cells in that group, including zeroes.
+- Violin frequencies and zero counts use all cells. The displayed density uses a binned Gaussian estimate with Scott bandwidth, 512 positive-expression bins by default, and the observed expression range. Narrow peaks in the same bin can merge.
+- UMAPs use each finite coordinate. The expression color is the highest value in the pixel, with a separate cap at each gene’s positive 99th percentile. The default overview pools a 440 × 440 raster into 220 × 220 pixels by maximum. The paired view shows the most frequent major class at each location. A minority-class cell can supply the expression maximum in a pixel labeled with another class. Use the dot plot or summary for prevalence.
+- The full query computes pseudobulk and donor statistics from full counts. Use the number of contributing donors alongside a descriptive detection rate or mean.
+
+## Configure the server
+
+The H5AD must have raw counts in `X`, its gene identifiers in the `var` index, annotated cells in `obs`, and `obsm["X_umap"]`. The reader handles dense, CSR and CSC matrices. For supported gzip-compressed CSR layouts it can build an accelerated reader using a C compiler and libdeflate from the Python environment. Other layouts use the streamed reader. The container includes the native dependencies.
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `ATLAS_H5AD` | default atlas | required |
-| `ATLAS_HGNC` | HGNC complete set (downloaded if missing) | `$AISCI_DATA_DIR/atlas-expression-exploration/hgnc_complete_set.txt` |
-| `ATLAS_OBS_COLS` | class, cell type, region, donor[, extra]; leave class or region empty when the atlas has none (`,cell_type,,donorid`): its tables and plots are left out and named | `majorclass,celltype,tissue,donor,sampleid` |
-| `ATLAS_CLASS_ORDER` | display order of classes | retina layer order |
-| `ATLAS_TARGET_SUM`, `ATLAS_MIN_CELLS_DONOR` | normalization target; donor x group minimum | `10000`, `10` |
-| `AISCI_SLURM` | sbatch options for `submit_query` | `--cpus-per-task=4 --mem=300G --time=04:00:00` |
+| `ATLAS_H5AD` | Atlas path when a call omits `atlas` | Set a path or pass `atlas` to the tool |
+| `ATLAS_HGNC` | HGNC complete set, downloaded when needed for resolution | `$AISCI_DATA_DIR/atlas-expression-exploration/hgnc_complete_set.txt` |
+| `ATLAS_OBS_COLS` | Class, cell type, region, donor, then optional extra columns. Leave class or region empty when absent, e.g. `,cell_type,,donorid`. | `majorclass,celltype,tissue,donor,sampleid` |
+| `ATLAS_CLASS_ORDER` | Display order of major classes | `Rod,Cone,HC,BC,AC,RGC,MG,Astrocyte,Microglia,RPE` |
+| `ATLAS_TARGET_SUM`, `ATLAS_MIN_CELLS_DONOR` | Normalization target and minimum cells per donor/group | `10000`, `10` |
+| `ATLAS_WORKERS`, `ATLAS_BLOCK_NNZ` | Parallel CSR readers and target stored entries per block | Up to 8 available CPUs within affinity and Slurm allocation, `4000000` entries |
+| `ATLAS_GRID_SIZE`, `ATLAS_EXPRESSION_BINS` | Native square UMAP grid side and positive-expression bins. Higher values increase memory and display detail. | `440`, `512` |
+| `AISCI_SLURM` | Slurm submission options | `--cpus-per-task=8 --mem=16G --time=04:00:00` |
 
-Tested on the HRCA snRNA-seq atlas: 3,177,310 nuclei x 36,601 genes. The full-atlas step took
-11 min with a 218 GiB peak RSS.
+`AISCI_EXECUTOR=local` and `slurm` submit a background job. With `inline`, the submit call waits for job completion. See the [shared execution settings](../../README.md).
+
+## Retina performance
+
+The reference dataset has 3,177,310 nuclei and 36,601 genes. The 47-marker benchmark uses a new output directory and no precomputed expression index.
+
+The **standalone reference implementation** took 25.69 s and 0.91 GiB peak process-tree PSS to write four PNGs with eight readers and a cold local atlas file. Its full workflow took 37.34 s and 1.45 GiB. These are launch-to-exit measurements of the standalone program and exclude MCP transport and scheduling.
