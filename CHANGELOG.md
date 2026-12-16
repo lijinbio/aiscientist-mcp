@@ -113,6 +113,18 @@ versioned on its own ([Semantic Versioning](https://semver.org/)) and released w
   Leiden clusters. The skill promised this check, and AiScientist had no tool for it. Cells are joined by
   barcode. A new annotation removes the earlier comparison's files.
 
+## atlas-expression-exploration 0.1.0 - Unreleased
+
+### Added
+
+- `submit_query(figures_only=true)` computes PNGs for an arbitrary marker panel from the atlas counts. Completed `query_status` responses return the figure paths and any skipped groupings.
+- `plot_featureplot(gene=...)` selects one resolved marker from a full query. A paired map aligns the dominant major class and the highest marker expression in each pixel.
+
+### Changed
+
+- Stream requested genes together with full-library totals, use all cells for dot and violin summaries, and render UMAP features on a bounded grid. The violin density is a binned estimate. Donor-aware tables and per-cell query output remain available through a full query.
+- Configure CSR read parallelism and block size with `ATLAS_WORKERS` and `ATLAS_BLOCK_NNZ`. The default Slurm request is eight CPUs and 16 GiB. `ATLAS_GRID_SIZE` and `ATLAS_EXPRESSION_BINS` control raster and density resolution.
+
 ## atlas-expression-exploration 0.0.5 - Unreleased
 
 ### Fixed

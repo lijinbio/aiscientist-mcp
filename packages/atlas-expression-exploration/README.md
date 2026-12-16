@@ -55,3 +55,15 @@ The H5AD must have raw counts in `X`, its gene identifiers in the `var` index, a
 The reference dataset has 3,177,310 nuclei and 36,601 genes. The 47-marker benchmark uses a new output directory and no precomputed expression index.
 
 The **standalone reference implementation** took 25.69 s and 0.91 GiB peak process-tree PSS to write four PNGs with eight readers and a cold local atlas file. Its full workflow took 37.34 s and 1.45 GiB. These are launch-to-exit measurements of the standalone program and exclude MCP transport and scheduling.
+
+**MCP stdio measurements for version 0.1.0.** Each request launched a fresh client and server, used the local executor within a Slurm allocation, and read the shared atlas in place with eight CSR readers. Each run used a fresh query directory and Matplotlib font cache. The shared filesystem page cache was unmanaged. Wall time includes client and server startup, submission, status polling, rendering, file output and shutdown. Peak PSS was sampled across the entire process tree about every 0.35 s.
+
+| Request | Launch to exit | Peak tree PSS |
+| --- | ---: | ---: |
+| 47 markers, four PNGs | 36.17 s | 1.77 GiB |
+| RHO, four PNGs including paired class and expression maps | 27.45 s | 1.63 GiB |
+| 47 markers, full query, summary retrieval, four PDF and PNG exports, report | 43.13 s | 1.78 GiB |
+
+All fields in the full-query donor tables matched the validated standalone TSVs at their printed precision after aligning 470 major-class, 5,781 cell-type and 1,410 region-by-class rows. The figures-only and full runs both used all cells. These are single-run measurements. Network storage, CPU allocation, input encoding and panel size affect latency.
+
+Compared with the archived per-cell output, all 3,177,310 cell IDs, class/type/region/donor labels, UMAP coordinates, full-library totals and all 19,551,697 nonzero marker counts matched. The maximum absolute difference in normalized expression was 4.77 × 10⁻⁷.
