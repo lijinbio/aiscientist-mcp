@@ -25,8 +25,28 @@ class Settings:
             atlas=e("ATLAS_H5AD", ""),
             data_dir=data_dir,
             hgnc=Path(e("ATLAS_HGNC", str(data_dir / "hgnc_complete_set.txt"))),
-            obs_cols=e("ATLAS_OBS_COLS", "majorclass,celltype,tissue,donor,sampleid"),
+            obs_cols=e("ATLAS_OBS_COLS", "auto"),
             class_order=e("ATLAS_CLASS_ORDER", "Rod,Cone,HC,BC,AC,RGC,MG,Astrocyte,Microglia,RPE"),
             target_sum=float(e("ATLAS_TARGET_SUM", "10000")),
             min_cells_donor=int(e("ATLAS_MIN_CELLS_DONOR", "10")),
         )
+
+
+def reader_settings():
+    from .reader import cli_workers
+
+    available = cli_workers()
+    workers = min(available, int(os.environ.get("ATLAS_WORKERS", available)))
+    block = int(os.environ.get("ATLAS_BLOCK_NNZ", 4000000))
+    if workers < 1 or block < 1:
+        raise ValueError("ATLAS_WORKERS and ATLAS_BLOCK_NNZ must be positive")
+    return workers, block
+
+
+def display_settings():
+    from .plots import BINS, GRID, check_resolution
+
+    grid = int(os.environ.get("ATLAS_GRID_SIZE", GRID))
+    bins = int(os.environ.get("ATLAS_EXPRESSION_BINS", BINS))
+    check_resolution(grid, bins)
+    return grid, bins

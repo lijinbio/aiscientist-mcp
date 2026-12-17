@@ -41,3 +41,20 @@ def test_extract_tables_figures(atlas):
     )
     _, text = core.report(q)
     assert "Highest in RPE" in text and "dotplot_majorclass.png" in text
+
+
+def test_report_overview_shows_ties_and_zero_detection():
+    rows = pd.DataFrame(
+        {
+            "gene": ["G", "G", "Z"],
+            "type": ["A", "B", "C"],
+            "rank_pseudobulk": [1, 1, 1],
+            "n_expressing": [4, 3, 0],
+            "pct_expressing": [20, 30, 0],
+            "pseudobulk_cp10k": [2, 2, 0],
+            "n_donors": [2, 1, 3],
+        }
+    )
+    overview = core.marker_overview(rows, "type")
+    assert "| G | A, B | 20.0, 30.0 | 2, 2 | 2, 1 |" in overview
+    assert "| Z | No detection | 0 | 0 |" in overview

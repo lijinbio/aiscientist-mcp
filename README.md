@@ -59,7 +59,7 @@ The catalog is generated from each server's `pyproject.toml` and tool list by
 
 | Server | Version | Tools | Image |
 | --- | --- | --- | --- |
-| [`atlas-expression-exploration`](packages/atlas-expression-exploration) | 0.0.5 | `resolve_genes`, `submit_query`, `query_status`, `get_summary`, `plot_dotplot`, `plot_violin`, `plot_featureplot`, `write_report`, `list_queries` | `ghcr.io/lijinbio/mcp-atlas-expression-exploration:0.0.5` |
+| [`atlas-expression-exploration`](packages/atlas-expression-exploration) | 0.1.0 | `resolve_genes`, `submit_query`, `query_status`, `get_summary`, `plot_dotplot`, `plot_violin`, `plot_featureplot`, `write_report`, `list_queries` | `ghcr.io/lijinbio/mcp-atlas-expression-exploration:0.1.0` |
 | [`cellqc`](packages/cellqc) | 0.0.7 | `run_cellqc`, `cellqc_job_status` | `ghcr.io/lijinbio/mcp-cellqc:0.0.7` |
 | [`scgpt-annotation`](packages/scgpt-annotation) | 0.0.4 | `scgpt_annotate`, `scgpt_compare`, `scgpt_job_status` | `ghcr.io/lijinbio/mcp-scgpt-annotation:0.0.4` |
 | [`scrna-analysis`](packages/scrna-analysis) | 0.0.6 | `run_scanpy_qc`, `run_clustering`, `run_de`, `run_enrichment`, `run_depth_matched_de`, `run_gsea_prerank`, `run_doublet_detection`, `run_integration`, `run_pseudobulk_de`, `run_composition`, `run_marker_annotation`, `scrna_job_status` | `ghcr.io/lijinbio/mcp-scrna-analysis:0.0.6` |
@@ -89,15 +89,15 @@ never `main`.
 mamba create -y -n aiscientist_mcp -c conda-forge python=3.13 scanpy=1.12.5 anndata=0.13.4 pyarrow=26.0.0 mcp=2.3.0
 conda activate aiscientist_mcp
 pip install --no-deps "git+https://github.com/lijinbio/aiscientist-mcp@common-v0.0.2#subdirectory=packages/common"
-pip install --no-deps "git+https://github.com/lijinbio/aiscientist-mcp@atlas-expression-exploration-v0.0.3#subdirectory=packages/atlas-expression-exploration"
+pip install --no-deps "git+https://github.com/lijinbio/aiscientist-mcp@atlas-expression-exploration-v0.1.0#subdirectory=packages/atlas-expression-exploration"
 aiscientist-mcp --server atlas-expression-exploration-mcp tools
 ```
 
 ### Container image
 
 ```bash
-apptainer pull mcp-atlas-expression-exploration_0.0.3.sif docker://ghcr.io/lijinbio/mcp-atlas-expression-exploration:0.0.3
-apptainer exec --bind /path/to/data mcp-atlas-expression-exploration_0.0.3.sif atlas-expression-exploration-mcp
+apptainer pull mcp-atlas-expression-exploration_0.1.0.sif docker://ghcr.io/lijinbio/mcp-atlas-expression-exploration:0.1.0
+apptainer exec --bind /path/to/data mcp-atlas-expression-exploration_0.1.0.sif atlas-expression-exploration-mcp
 ```
 
 The image runs the server and its jobs. Choose the executor (`AISCI_EXECUTOR`) by how the server
@@ -112,7 +112,7 @@ is called:
 ### Claude Code
 
 ```bash
-claude mcp add-json --scope project atlas-expression-exploration '{"type":"stdio","command":"atlas-expression-exploration-mcp","env":{"ATLAS_H5AD":"/path/to/atlas.h5ad","AISCI_DATA_DIR":"/path/to/data","AISCI_SLURM":"--partition=<partition> --account=<account> --cpus-per-task=4 --mem=300G --time=04:00:00"},"timeout":900000}'
+claude mcp add-json --scope project atlas-expression-exploration '{"type":"stdio","command":"atlas-expression-exploration-mcp","env":{"ATLAS_H5AD":"/path/to/atlas.h5ad","AISCI_DATA_DIR":"/path/to/data","AISCI_SLURM":"--partition=<partition> --account=<account> --cpus-per-task=8 --mem=16G --time=04:00:00"},"timeout":900000}'
 claude mcp get atlas-expression-exploration
 ```
 

@@ -5,17 +5,19 @@ summary tables; the plot and report functions read only that file.
 """
 
 import difflib
+import hashlib
+import json
 import logging
 import re
 from pathlib import Path
 
 import anndata as ad
 import h5py
-import matplotlib as mpl
 import numpy as np
 import pandas as pd
-import scanpy as sc
 import scipy.sparse as sp
+
+from .sources import count_source, feature_axis, obs_columns
 
 LEVELS = ("majorclass", "celltype", "region_class")
 # What a level groups by needs: majorclass the class column, region_class the region and class columns.
@@ -28,26 +30,44 @@ log = logging.getLogger(__name__)
 def read_var_names(h5ad):
     """Gene names from `var` only, without loading the matrix."""
     with h5py.File(h5ad, "r") as f:
-        return ad.io.read_elem(f["var"]).index.astype(str)
+        _, var_path, mirror = count_source(f)
+        return feature_axis(f[var_path], mirror)[2]
+
+
+def resolve_request(names, h5ad, load_reference):
+    """Look up feature IDs and duplicated display symbols on the count matrix's axis."""
+    with h5py.File(h5ad, "r") as f:
+        _, var_path, mirror = count_source(f)
+        ids, symbols, keys = feature_axis(f[var_path], mirror)
+    return resolve(names, keys, load_reference, feature_ids=ids if mirror else None, symbols=symbols)
 
 
 def load_hgnc(path):
     return pd.read_csv(path, sep="\t", dtype=str, low_memory=False).fillna("")
 
 
-def resolve(names, atlas, hgnc):
-    """Map each query name to one atlas gene: exact, case-insensitive, then HGNC symbol/previous/alias/ID."""
+def resolve(names, atlas, hgnc, *, feature_ids=None, symbols=None):
+    """Resolve exact features, case-insensitive names and HGNC aliases to unambiguous count columns."""
     upper = {}
-    for g in atlas:
-        upper.setdefault(g.upper(), []).append(g)
+    for key, symbol in zip(atlas, atlas if symbols is None else symbols, strict=True):
+        upper.setdefault(str(symbol).upper(), []).append(key)
+    ids = {} if feature_ids is None else {i.upper(): g for i, g in zip(feature_ids, atlas, strict=True)}
     rows = []
     for q in names:
         hit, how, cand = "", "unresolved", ""
-        if q in upper.get(q.upper(), []):
+        matches = upper.get(q.upper(), [])
+        if q.upper() in ids:
+            hit = ids[q.upper()]
+            how = "exact" if hit == q else "feature_id"
+        elif q in matches:
             hit, how = q, "exact"
-        elif len(upper.get(q.upper(), [])) == 1:
-            hit, how = upper[q.upper()][0], "case_insensitive"
+        elif len(matches) == 1:
+            hit, how = matches[0], "case_insensitive"
+        elif matches:
+            how, cand = "ambiguous", ",".join(sorted(matches))
         else:
+            if callable(hgnc):
+                hgnc = hgnc()
             for method, col in [("hgnc_symbol", "symbol"), ("hgnc_previous", "prev_symbol"),
                                 ("hgnc_alias", "alias_symbol"), ("hgnc_id", "hgnc_id"),
                                 ("ensembl_id", "ensembl_gene_id")]:  # fmt: skip
@@ -57,7 +77,7 @@ def resolve(names, atlas, hgnc):
                 found = set()
                 for _, r in hgnc[m].iterrows():  # approved symbol, else a previous symbol the atlas uses
                     syms = [r.symbol] if r.symbol.upper() in upper else r.prev_symbol.split("|")
-                    found |= {upper[s.upper()][0] for s in syms if s and s.upper() in upper}
+                    found.update(key for sym in syms for key in upper.get(sym.upper(), []))
                 if len(found) == 1:
                     hit, how = found.pop(), method
                 elif found:
@@ -101,41 +121,57 @@ def level_keys(cls, typ, reg):
 
 
 def summarize(q, keys, donor, min_cells):
-    """Per group and gene: cell-level stats (scanpy aggregate) and donor-level pseudobulk CP10k."""
-    obs = q.obs
-    agg = sc.get.aggregate(q, by=keys, func=["mean", "count_nonzero"])
-    pb = sc.get.aggregate(q, by=keys, func="sum", layer="counts")
-    idx = pd.MultiIndex.from_frame(agg.obs[keys].astype(str))
-    n = obs.groupby(keys, observed=True).size()
-    n.index = pd.MultiIndex.from_frame(n.index.to_frame().astype(str))
-    tot = obs.groupby(keys, observed=True)["total_counts"].sum()
-    tot.index = n.index
-    don = sc.get.aggregate(q, by=[*keys, donor], func="sum", layer="counts")
-    dobs = don.obs[[*keys, donor]].astype(str)
-    dn = obs.groupby([*keys, donor], observed=True).agg(n=("total_counts", "size"), t=("total_counts", "sum"))
-    dn.index = pd.MultiIndex.from_frame(dn.index.to_frame().astype(str))
-    dmi = pd.MultiIndex.from_frame(dobs)
-    out = []
-    for j, g in enumerate(q.var_names):
-        t = pd.DataFrame(index=idx)
-        t["gene"] = g
-        t["n_cells"] = n.reindex(idx).to_numpy()
-        t["n_expressing"] = agg.layers["count_nonzero"][:, j]
-        t["pct_expressing"] = 100 * t["n_expressing"] / t["n_cells"]
-        t["mean_lognorm"] = agg.layers["mean"][:, j]
-        t["pseudobulk_cp10k"] = np.asarray(pb.layers["sum"][:, j]).ravel() / tot.reindex(idx).to_numpy() * 1e4
-        d = pd.DataFrame({"c": np.asarray(don.layers["sum"][:, j]).ravel()}, index=dmi).join(dn)
-        d = d[d["n"] >= min_cells]
-        d["cp10k"] = d["c"] / d["t"] * 1e4
-        dg = d.groupby(level=list(range(len(keys))))
-        t["n_donors"] = dg.size().reindex(idx).fillna(0).astype(int).to_numpy()
-        t["donor_median_cp10k"] = dg["cp10k"].median().reindex(idx).to_numpy()
-        t["donor_q25_cp10k"] = dg["cp10k"].quantile(0.25).reindex(idx).to_numpy()
-        t["donor_q75_cp10k"] = dg["cp10k"].quantile(0.75).reindex(idx).to_numpy()
-        t["frac_donors_detected"] = dg["c"].apply(lambda c: (c > 0).mean()).reindex(idx).to_numpy()
-        t["rank_pseudobulk"] = t["pseudobulk_cp10k"].rank(ascending=False, method="min").astype(int)
-        out.append(t.reset_index())
-    return pd.concat(out, ignore_index=True)
+    """Aggregate sparse gene columns by observed groups and eligible donor/group pairs."""
+    grouped = q.obs.groupby(keys, observed=True, sort=True)
+    sizes = grouped.size()
+    labels = sizes.index.to_frame(index=False)
+    group = grouped.ngroup().to_numpy(dtype=np.intp)
+    n = sizes.to_numpy()
+    totals = q.obs["total_counts"].to_numpy()
+    group_totals = np.bincount(group, weights=totals, minlength=len(n))
+
+    donor_codes, donors = pd.factorize(q.obs[donor])
+    pair_keys, pair = np.unique(group * len(donors) + donor_codes, return_inverse=True)
+    eligible = np.bincount(pair) >= min_cells
+    donor_groups = (pair_keys // len(donors))[eligible]
+    donor_totals = np.bincount(pair, weights=totals)[eligible]
+    n_donors = np.bincount(donor_groups, minlength=len(n))
+
+    counts = q.layers["counts"].tocsc()
+    normalized = q.X.tocsc()
+    rows = []
+    for j, gene in enumerate(q.var_names):
+        start, stop = counts.indptr[j : j + 2]
+        cell = counts.indices[start:stop]
+        raw = counts.data[start:stop]
+        groups = group[cell]
+        detected = np.bincount(groups[raw > 0], minlength=len(n))
+        bulk = np.bincount(groups, weights=raw, minlength=len(n))
+        donor_bulk = np.bincount(pair[cell], weights=raw, minlength=len(pair_keys))[eligible]
+        start, stop = normalized.indptr[j : j + 2]
+        log_sum = np.bincount(
+            group[normalized.indices[start:stop]], weights=normalized.data[start:stop], minlength=len(n)
+        )
+
+        t = labels.copy()
+        t["gene"] = gene
+        t["n_cells"] = n
+        t["n_expressing"] = detected
+        t["pct_expressing"] = 100 * detected / n
+        t["mean_lognorm"] = log_sum / n
+        t["pseudobulk_cp10k"] = np.divide(bulk, group_totals, out=np.full(len(n), np.nan), where=group_totals > 0) * 1e4
+        t["n_donors"] = n_donors
+        donor_cp10k = (
+            np.divide(donor_bulk, donor_totals, out=np.full(len(donor_bulk), np.nan), where=donor_totals > 0) * 1e4
+        )
+        dg = pd.Series(donor_cp10k).groupby(donor_groups)
+        for name, quantile in (("median", 0.5), ("q25", 0.25), ("q75", 0.75)):
+            t[f"donor_{name}_cp10k"] = dg.quantile(quantile).reindex(range(len(n))).to_numpy()
+        with_detection = np.bincount(donor_groups[donor_bulk > 0], minlength=len(n))
+        t["frac_donors_detected"] = np.divide(with_detection, n_donors, out=np.full(len(n), np.nan), where=n_donors > 0)
+        t["rank_pseudobulk"] = t["pseudobulk_cp10k"].rank(ascending=False, method="min").astype("Int64")
+        rows.append(t)
+    return pd.concat(rows, ignore_index=True)
 
 
 def _csc_query_counts(encoded, indices, n_obs):
@@ -175,18 +211,25 @@ def _csc_query_counts(encoded, indices, n_obs):
     return selected.tocsr(), totals
 
 
-def extract(h5ad, genes, outdir, obs_cols, class_order, target_sum=1e4, min_cells_donor=10):
+def extract(h5ad, genes, outdir, obs_cols, class_order, target_sum=1e4, min_cells_donor=10, figures_only=False):
     """Keep query genes while summing full-library counts in bounded matrix chunks."""
     out = Path(outdir)
     out.mkdir(parents=True, exist_ok=True)
-    cls, typ, reg, donor, extra = obs_roles(obs_cols)
-    cols = list(dict.fromkeys(c for c in (cls, typ, reg, donor, *extra) if c))
     # Reading only named HDF5 elements also excludes unrelated raw/layers, which
     # an AnnData backed reader may still materialize before the matrix is sliced.
     with h5py.File(h5ad, "r") as handle:
-        obs = ad.io.read_elem(handle["obs"])
-        var = ad.io.read_elem(handle["var"])
-        missing = sorted(set(cols) - set(obs.columns))
+        matrix_path, var_path, mirror = count_source(handle)
+        cls, typ, reg, donor, extra = obs_roles(obs_columns(handle, obs_cols, mirror))
+        cols = list(dict.fromkeys(c for c in (cls, typ, reg, donor, *extra) if c))
+        if figures_only:
+            cols = list(dict.fromkeys(c for c in (cls, typ) if c))
+        frame = handle["obs"]
+        var = ad.io.read_elem(handle[var_path])
+        if mirror:
+            ids, _, var_keys = feature_axis(handle[var_path], True)
+            var["feature_id"] = ids
+            var.index = var_keys
+        missing = sorted(set(cols) - set(frame))
         if missing:
             raise ValueError(f"atlas is missing observation columns {missing}; configure ATLAS_OBS_COLS")
         if "obsm/X_umap" not in handle:
@@ -194,47 +237,84 @@ def extract(h5ad, genes, outdir, obs_cols, class_order, target_sum=1e4, min_cell
         indices = var.index.get_indexer(genes)
         if (indices < 0).any():
             raise ValueError("query genes must be resolved against the atlas first")
-        matrix = ad.io.sparse_dataset(handle["X"]) if isinstance(handle["X"], h5py.Group) else handle["X"]
-        if getattr(matrix, "format", None) == "csc":
-            selected, totals = _csc_query_counts(handle["X"], indices, len(obs))
-        else:
+        index_key = frame.attrs["_index"]
+        obs = pd.DataFrame({col: ad.io.read_elem(frame[col]) for col in cols}, index=None)
+        obs.index = pd.Index(ad.io.read_elem(frame[index_key]), name=None if index_key == "_index" else index_key)
+        encoded = handle[matrix_path]
+        kind = encoded.attrs.get("encoding-type", "array")
+        coords = ad.io.read_elem(handle["obsm/X_umap"])
+        if kind == "csc_matrix":
+            selected, totals = _csc_query_counts(encoded, indices, len(obs))
+        elif kind != "csr_matrix":
             totals = np.empty(len(obs), dtype=np.float64)
             chunks = []
             for start in range(0, len(obs), CHUNK_ROWS):
                 stop = min(start + CHUNK_ROWS, len(obs))
-                chunk = matrix[start:stop, :]
+                chunk = encoded[start:stop, :]
                 totals[start:stop] = np.ravel(chunk.sum(axis=1, dtype=np.float64))
                 chunks.append(sp.csr_matrix(chunk[:, indices]))
             selected = sp.vstack(chunks, format="csr")
-        obs = obs[cols].copy()
-        obs["total_counts"] = totals
-        q = ad.AnnData(
-            selected,
-            obs=obs,
-            var=var.iloc[indices].copy(),
-            obsm={"X_umap": ad.io.read_elem(handle["obsm/X_umap"])},
-        )
-    log.info("extracted %s without loading the full atlas matrix", q)
-    q.layers["counts"] = q.X.copy()
-    # Same as sc.pp.normalize_total(target_sum) on the full matrix: divide by full-library totals.
-    scale = np.divide(target_sum, totals, out=np.zeros_like(totals), where=totals != 0)
-    q.X = sp.csr_matrix(sp.diags(scale) @ q.X, dtype=np.float32)
-    sc.pp.log1p(q)
+    if kind == "csr_matrix":
+        from .reader import read_csr
+        from .settings import reader_settings
 
+        selected, totals = read_csr(h5ad, indices, *reader_settings(), path=matrix_path)
+    selected.sum_duplicates()
+    selected.eliminate_zeros()
+    obs["total_counts"] = totals
+    q = ad.AnnData(
+        selected.astype(np.float32, copy=not figures_only),
+        obs=obs,
+        var=var.iloc[indices].copy(),
+        obsm={"X_umap": coords},
+    )
+    log.info("extracted %s without loading the full atlas matrix", q)
+    if not figures_only:
+        q.layers["counts"] = selected
+    scale = np.divide(target_sum, totals, out=np.zeros_like(totals), where=totals > 0)
+    for row in range(0, q.n_obs, 65536):
+        ptr = q.X.indptr[row : row + min(65536, q.n_obs - row) + 1]
+        data = q.X.data[ptr[0] : ptr[-1]]
+        data[:] = data * np.repeat(scale[row : row + len(ptr) - 1], np.diff(ptr))
+        np.log1p(data, out=data)
+    q.uns["log1p"] = {"base": None}
+    for col in cols:
+        cat = pd.Categorical(q.obs[col]).remove_unused_categories()
+        cat = cat.rename_categories(cat.categories.astype(str))
+        if (cat.codes < 0).any():
+            if "NA" not in cat.categories:
+                cat = cat.add_categories(["NA"])
+            cat = cat.fillna("NA")
+        q.obs[col] = cat
     major = None
     if cls:  # cell types in class order, each under the class most of its cells have
-        pref = [c for c in class_order.split(",") if c in set(q.obs[cls])]
-        classes = pref + sorted(set(q.obs[cls].astype(str)) - set(pref), key=natural)
+        observed = list(q.obs[cls].cat.categories)
+        pref = [c for c in class_order.split(",") if c in observed]
+        classes = pref + sorted(set(observed) - set(pref), key=natural)
         major = q.obs.groupby(typ, observed=True)[cls].agg(lambda s: s.value_counts().index[0])
         types = sorted(major.index, key=lambda t: (classes.index(major[t]), natural(t)))
-        q.obs[cls] = pd.Categorical(q.obs[cls].astype(str), classes, ordered=True)
+        q.obs[cls] = pd.Categorical(q.obs[cls], classes, ordered=True)
     else:
-        types = sorted(set(q.obs[typ].dropna().astype(str)), key=natural)
-    q.obs[typ] = pd.Categorical(q.obs[typ].astype(str), types, ordered=True)
+        types = sorted(q.obs[typ].cat.categories, key=natural)
+    q.obs[typ] = pd.Categorical(q.obs[typ], types, ordered=True)
     q.uns["query"] = {"genes": list(genes), "class_col": cls, "type_col": typ, "region_col": reg,
                       "donor_col": donor, "target_sum": target_sum,
-                      "min_cells_donor": min_cells_donor, "source": str(h5ad)}  # fmt: skip
+                      "min_cells_donor": min_cells_donor, "source": str(h5ad), "counts_path": matrix_path}  # fmt: skip
+    if figures_only:
+        from aiscientist_mcp.common.jobs import write_json
+
+        from .plots import plot_query
+
+        files, skipped = plot_query(q, out, ("dotplot", "violin", "featureplot"), formats=("png",))
+        write_json(
+            out,
+            "figures.json",
+            {"files": files, "skipped": skipped, "counts_path": matrix_path, "class_col": cls, "type_col": typ},
+        )
+        return
     q.write_h5ad(out / "query.h5ad")
+    q.X = q.X.tocsc()
+    q.layers["counts"] = q.layers["counts"].tocsc()
 
     for name, keys in level_keys(cls, typ, reg).items():
         tab = summarize(q, keys, donor, min_cells_donor)
@@ -243,85 +323,70 @@ def extract(h5ad, genes, outdir, obs_cols, class_order, target_sum=1e4, min_cell
         tab.to_csv(out / f"summary_{name}.tsv", sep="\t", index=False, float_format="%.6g")
 
 
-def style():
-    """scanpy defaults; PDF text as editable Helvetica, scatter layers rasterized at 500 DPI."""
-    mpl.use("Agg")
-    sc.set_figure_params(dpi_save=500, vector_friendly=True, frameon=False, fontsize=8)
-    mpl.rcParams.update({"pdf.use14corefonts": True, "font.family": "sans-serif",
-                         "font.sans-serif": ["Helvetica", "Nimbus Sans", "DejaVu Sans"]})  # fmt: skip
-    logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
+def _plot(qdir, kind, groupby=None, genes=None, vmax_quantile=0.99):
+    from .plots import plot_query
 
-
-def _save(fig, out, stem):
-    fig.savefig(out / f"{stem}.pdf", bbox_inches="tight")
-    fig.savefig(out / f"{stem}.png", dpi=200, bbox_inches="tight")
-    return [str(out / f"{stem}.pdf"), str(out / f"{stem}.png")]
+    with h5py.File(Path(qdir) / "query.h5ad") as f:
+        meta = ad.io.read_elem(f["uns/query"])
+        cols = {c for c in (meta.get("class_col"), meta["type_col"], groupby) if c}
+        if not cols.issubset(f["obs"].keys()):
+            raise ValueError("unknown grouping column")
+        obs = pd.DataFrame({col: ad.io.read_elem(f["obs"][col]) for col in cols})
+        q = ad.AnnData(ad.io.read_elem(f["X"]), obs=obs, var=ad.io.read_elem(f["var"]))
+        q.uns["query"] = meta
+        if kind == "featureplot" and "obsm/X_umap" in f:
+            q.obsm["X_umap"] = f["obsm/X_umap"][:]
+    out = Path(qdir)
+    if kind == "featureplot" and genes is not None:
+        genes = list(dict.fromkeys(genes))
+        if genes != list(q.var_names):
+            # Atlas symbols can contain path separators. Keep each selection in
+            # its own directory and reserve the query root for the overview.
+            digest = hashlib.sha256(json.dumps(genes).encode()).hexdigest()[:20]
+            out = out / "selected_markers" / digest
+    return plot_query(q, out, (kind,), groupby=groupby, genes=genes, vmax_quantile=vmax_quantile)
 
 
 def dotplot(qdir):
-    """scanpy dot plots by class and by cell type. Returns the written files, and a line for each plot
-    left out: the atlas has no class column, or the column has one value and so groups nothing."""
-    import matplotlib.pyplot as plt
-
-    style()
-    q, out = sc.read_h5ad(Path(qdir) / "query.h5ad"), Path(qdir)
-    m, files, skipped = q.uns["query"], [], []
-    for role, level in (("class", m.get("class_col", "")), ("cell type", m["type_col"])):
-        if not level:
-            skipped.append(f"No dot plot by {role}: the atlas has no {role} column.")
-            continue
-        values = q.obs[level].dropna().astype(str).unique()
-        if len(values) < 2:
-            only = f" ({values[0]})" if len(values) else ""
-            skipped.append(f"No dot plot by {role}: its column {level} has one value{only} in every cell, "
-                           "so it groups nothing.")  # fmt: skip
-            continue
-        dp = sc.pl.dotplot(q, list(q.var_names), groupby=level, swap_axes=True, return_fig=True,
-                           colorbar_title="Mean log1p(CP10k)\nin group", size_title="% cells\nexpressing")  # fmt: skip
-        dp.savefig(out / f"dotplot_{level}.pdf")
-        dp.savefig(out / f"dotplot_{level}.png", dpi=200)
-        files += [str(out / f"dotplot_{level}.pdf"), str(out / f"dotplot_{level}.png")]
-        plt.close("all")
-    return files, skipped
+    return _plot(qdir, "dotplot")
 
 
 def violin(qdir, groupby=None):
-    """scanpy violin of per-cell log1p(CP10k) (all cells, zeros included), by `groupby`, else by class,
-    else by cell type when the atlas has no class column. Returns the written files."""
-    import matplotlib.pyplot as plt
-
-    style()
-    q, out = sc.read_h5ad(Path(qdir) / "query.h5ad"), Path(qdir)
-    grp = groupby or q.uns["query"].get("class_col") or q.uns["query"]["type_col"]
-    sc.pl.violin(q, list(q.var_names), groupby=grp, stripplot=False, rotation=90,
-                 ylabel=[f"{g}\nlog1p(CP10k)" for g in q.var_names], show=False)  # fmt: skip
-    files = _save(plt.gcf(), out, f"violin_{grp}")
-    plt.close("all")
-    return files
+    return _plot(qdir, "violin", groupby=groupby)[0]
 
 
-def featureplot(qdir, vmax_quantile=0.99):
-    """scanpy UMAP; zero cells light gray, expressing cells on top, color capped per gene at the
-    `vmax_quantile` of expressing cells. Returns the written files."""
-    import matplotlib.pyplot as plt
-
-    style()
-    q, out = sc.read_h5ad(Path(qdir) / "query.h5ad"), Path(qdir)
-    genes = list(q.var_names)
-    x = q[:, genes].X.toarray()
-    vmax = [float(np.quantile(v[v > 0], vmax_quantile)) if (v > 0).any() else 1.0 for v in x.T]
-    cmap = mpl.colors.LinearSegmentedColormap.from_list("gray_red", ["#d9d9d9", "#fcbba1", "#cb181d", "#67000d"])
-    sc.pl.umap(q, color=genes, cmap=cmap, vmin=0, vmax=vmax, sort_order=True, ncols=3,
-               colorbar_loc="right", show=False)  # fmt: skip
-    files = _save(plt.gcf(), out, "featureplot")
-    plt.close("all")
-    return files
+def featureplot(qdir, vmax_quantile=0.99, genes=None):
+    return _plot(qdir, "featureplot", genes=genes, vmax_quantile=vmax_quantile)[0]
 
 
 def md_table(df):
     rows = [list(map(str, r)) for r in df.itertuples(index=False)]
     return "\n".join(["| " + " | ".join(df.columns) + " |", "|" + "---|" * len(df.columns)]
                      + ["| " + " | ".join(r) + " |" for r in rows])  # fmt: skip
+
+
+def marker_overview(table, group):
+    """One row per marker; include all tied groups and keep each group's statistics aligned."""
+    rows = []
+    for gene, values in table.groupby("gene", sort=False):
+        if not values["n_expressing"].any():
+            rows.append([gene, "No detection", "0", "0", "—"])
+            continue
+        top = values[values["rank_pseudobulk"] == 1]
+        rows.append(
+            [
+                gene,
+                ", ".join(top[group].astype(str)),
+                ", ".join(f"{v:.1f}" for v in top["pct_expressing"]),
+                ", ".join(f"{v:.3g}" for v in top["pseudobulk_cp10k"]),
+                ", ".join(str(int(v)) for v in top["n_donors"]),
+            ]
+        )
+    return md_table(
+        pd.DataFrame(
+            rows, columns=["Marker", f"Leading group ({group})", "Detected (%)", "Pseudobulk CP10k", "Eligible donors"]
+        )
+    )
 
 
 def report(qdir, min_donors=5, max_rows=20):
@@ -346,9 +411,20 @@ def report(qdir, min_donors=5, max_rows=20):
                   f"cell type ({typ}).", ""]  # fmt: skip
     elif not (d / "summary_region_class.tsv").is_file():
         lines += ["The atlas has no region column, so there is no region-by-class table.", ""]
+    lines += [
+        "## Marker summary",
+        "",
+        "Groups are ranked by pooled CP10k. Tied groups and their statistics appear in the same order.",
+        "",
+        marker_overview(main, grp),
+        "",
+    ]
     for g, t in main.groupby("gene", sort=False):
         t = t.sort_values("rank_pseudobulk")
         top = t.iloc[0]
+        if not t["n_expressing"].any():
+            lines += [f"## {g}", "", "No cells had a positive raw count for this marker.", ""]
+            continue
         said = (f"Highest in {top[grp]}: {top.pseudobulk_cp10k:.3g} pseudobulk CP10k, {top.pct_expressing:.1f}% of "
                 f"{top.n_cells:,} cells, detected in {top.frac_donors_detected:.0%} of {top.n_donors} donors")  # fmt: skip
         if len(t) > 1:

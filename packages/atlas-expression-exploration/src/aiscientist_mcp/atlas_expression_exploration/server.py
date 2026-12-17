@@ -4,9 +4,14 @@ Flow: resolve_genes -> submit_query -> query_status (poll until COMPLETED) -> ge
 plot_dotplot, plot_violin, plot_featureplot -> write_report.
 """
 
+import fcntl
+import hashlib
+import json
 import re
 import sys
+import tempfile
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -24,7 +29,7 @@ GENE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,40}$")
 server = make_server(
     SERVER_NAME,
     "Gene expression across the annotated cell types of a single-cell atlas. Flow: resolve_genes -> "
-    "submit_query -> query_status (poll until COMPLETED; the full-atlas load takes ~10-15 min) -> "
+    "submit_query -> query_status. Use figures_only for fresh full-cell PNGs. For donor tables use "
     "get_summary, plot_dotplot, plot_violin, plot_featureplot -> write_report. Percentages and means are "
     "descriptive; report donor support (n_donors, frac_donors_detected) with any claim.",
 )
@@ -55,15 +60,20 @@ def _hgnc(cfg):
     p = cfg.hgnc
     if not p.exists() or p.stat().st_size == 0:
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".part")
-        urllib.request.urlretrieve(HGNC_URL, tmp)  # fixed https URL
-        tmp.replace(p)
+        with tempfile.NamedTemporaryFile(dir=p.parent, delete=False) as f:
+            tmp = Path(f.name)
+        try:
+            urllib.request.urlretrieve(HGNC_URL, tmp)
+            tmp.replace(p)
+        finally:
+            tmp.unlink(missing_ok=True)
     return p
 
 
 def _resolve(cfg, atlas, genes):
     core = _core()
-    return core.resolve(_genes(genes), core.read_var_names(atlas), core.load_hgnc(_hgnc(cfg)))
+    names = _genes(genes)
+    return core.resolve_request(names, atlas, lambda: core.load_hgnc(_hgnc(cfg)))
 
 
 def _qdir(cfg, query_id):
@@ -74,11 +84,24 @@ def _completed(cfg, query_id):
     d = _qdir(cfg, query_id)
     if jobs.status(_job_cfg(), d).get("state") != "COMPLETED":
         raise ValueError(f"query {query_id} is not COMPLETED yet; poll query_status")
+    if jobs.read_state(d).get("figures_only"):
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        raise ToolError(
+            "This is a figures-only request. query_status returns its PNGs. Submit a full query for tables or additional exports."
+        )
     return d
 
 
+@contextmanager
+def _submit_lock(directory):
+    with jobs.managed_file(directory, ".submit.lock").open("a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
 def _job_cfg():
-    return jobs.JobSettings.from_env("--cpus-per-task=4 --mem=300G --time=04:00:00")
+    return jobs.JobSettings.from_env("--cpus-per-task=8 --mem=16G --time=04:00:00")
 
 
 @tool(server)
@@ -92,11 +115,11 @@ def resolve_genes(genes: str, atlas: str = "") -> dict[str, Any]:
 
 
 @tool(server)
-def submit_query(genes: str, atlas: str = "", rerun: bool = False) -> dict[str, Any]:
-    """Start a query: resolve names, then stream the atlas counts in row chunks and write query.h5ad
-    plus summary tables. With the Slurm or local executor it returns at once with a query_id (poll
-    query_status); with the inline executor it returns when the step ends. Reuses a finished or
-    running query unless rerun=True."""
+def submit_query(genes: str, atlas: str = "", rerun: bool = False, figures_only: bool = False) -> dict[str, Any]:
+    """Submit full-cell atlas markers. With figures_only=True, poll query_status for fresh PNGs.
+    Otherwise the job writes per-cell expression and donor tables for the plot and report tools.
+    Local and Slurm jobs return immediately. Inline jobs finish within the call. A completed
+    query can be recomputed with rerun=True."""
     cfg, jc = Settings.from_env(), _job_cfg()
     with quiet():
         atlas = _atlas(cfg, atlas)
@@ -104,18 +127,47 @@ def submit_query(genes: str, atlas: str = "", rerun: bool = False) -> dict[str, 
         hits = list(dict.fromkeys(g for g in res["atlas_gene"] if g))
         if not hits:
             return {"state": "UNRESOLVED", "resolution": res.to_dict(orient="records")}
-        qid = f"{Path(atlas).stem}__{'_'.join(hits)}"[:120]
+        # Keep distinct panels and atlas versions separate even when a long gene list shares a prefix.
+        from .settings import display_settings
+
+        stamp = Path(atlas).stat()
+        key = [
+            atlas,
+            stamp.st_mtime_ns,
+            stamp.st_size,
+            hits,
+            cfg.obs_cols,
+            cfg.class_order,
+            cfg.target_sum,
+            cfg.min_cells_donor,
+            figures_only,
+        ]
+        if figures_only:
+            key.extend(display_settings())
+        digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:20]
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", f"{Path(atlas).stem}__{'_'.join(hits)}")[:90]
+        qid = f"{slug}__{digest}"
         qdir = child_dir(cfg.data_dir, qid, "query_id")
         qdir.mkdir(parents=True, exist_ok=True)
-        res.to_csv(qdir / "gene_resolution.tsv", sep="\t", index=False)
-        state = jobs.status(jc, qdir) if (qdir / "state.json").exists() else {}
-        if rerun or state.get("state") not in ("COMPLETED", "PENDING", "RUNNING"):
-            jobs.write_state(qdir, {"query_id": qid, "atlas": atlas, "genes": hits})
-            cmd = [sys.executable, "-m", "aiscientist_mcp.atlas_expression_exploration.extract", "--h5ad", atlas,
-                   "--genes", ",".join(hits), "--outdir", str(qdir), "--obs-cols", cfg.obs_cols,
-                   "--class-order", cfg.class_order, "--target-sum", str(cfg.target_sum),
-                   "--min-cells-donor", str(cfg.min_cells_donor)]  # fmt: skip
-            jobs.submit(jc, cmd, qdir, f"{SERVER_NAME}_{qid}")
+        with _submit_lock(qdir):
+            state = jobs.status(jc, qdir) if (qdir / "state.json").exists() else {}
+            if state.get("state") not in (
+                "PENDING",
+                "RUNNING",
+                "CONFIGURING",
+                "COMPLETING",
+                "SUSPENDED",
+                "UNKNOWN",
+            ) and (rerun or state.get("state") != "COMPLETED"):
+                res.to_csv(qdir / "gene_resolution.tsv", sep="\t", index=False)
+                jobs.write_state(qdir, {"query_id": qid, "atlas": atlas, "genes": hits, "figures_only": figures_only})
+                cmd = [sys.executable, "-m", "aiscientist_mcp.atlas_expression_exploration.extract", "--h5ad", atlas,
+                       "--genes", ",".join(hits), "--outdir", str(qdir), "--obs-cols", cfg.obs_cols,
+                       "--class-order", cfg.class_order, "--target-sum", str(cfg.target_sum),
+                       "--min-cells-donor", str(cfg.min_cells_donor)]  # fmt: skip
+                if figures_only:
+                    cmd.append("--figures-only")
+                jobs.submit(jc, cmd, qdir, f"{SERVER_NAME}_{qid}")
         state = jobs.status(jc, qdir)
     return {"query_id": qid, "state": state.get("state"), "job_id": state.get("job_id", ""),
             "resolution": res.to_dict(orient="records")}  # fmt: skip
@@ -129,7 +181,10 @@ def query_status(query_id: str) -> dict[str, Any]:
     with quiet():
         st = jobs.status(_job_cfg(), _qdir(cfg, query_id))
     keep = ("query_id", "state", "job_id", "slurm_opts", "note", "error", "elapsed_s")
-    return {k: st[k] for k in keep if k in st}
+    result = {k: st[k] for k in keep if k in st}
+    if st.get("figures_only") and st.get("state") == "COMPLETED":
+        result.update(json.loads((_qdir(cfg, query_id) / "figures.json").read_text()))
+    return result
 
 
 @tool(server)
@@ -168,7 +223,7 @@ def get_summary(
 
 @tool(server)
 def plot_dotplot(query_id: str) -> dict[str, Any]:
-    """scanpy dot plots by major class and by cell type (PDF with editable text, plus PNG).
+    """Full-cell dot plots by major class and by cell type (PDF with editable text, plus PNG).
     A plot the atlas has no column for, or whose column has one value, is not drawn: see `skipped`."""
     with quiet():
         files, skipped = _core().dotplot(_completed(Settings.from_env(), query_id))
@@ -177,18 +232,17 @@ def plot_dotplot(query_id: str) -> dict[str, Any]:
 
 @tool(server)
 def plot_violin(query_id: str, groupby: str = "") -> dict[str, Any]:
-    """scanpy violin plot of per-cell log1p(CP10k), all cells; groupby defaults to the class column.
+    """Binned Scott-bandwidth violin of per-cell log1p(CP10k), all cells; groupby defaults to the class column.
     An atlas without a class column defaults to the cell-type column."""
     with quiet():
         return {"files": _core().violin(_completed(Settings.from_env(), query_id), groupby or None)}
 
 
 @tool(server)
-def plot_featureplot(query_id: str) -> dict[str, Any]:
-    """scanpy UMAP feature plot; zero cells gray, expressing cells on top, color capped at q99 of
-    expressing cells per gene."""
+def plot_featureplot(query_id: str, gene: str = "") -> dict[str, Any]:
+    """UMAP pixel maxima with positive q99 color caps. Select one resolved gene for the paired major-class and expression maps when class labels exist."""
     with quiet():
-        return {"files": _core().featureplot(_completed(Settings.from_env(), query_id))}
+        return {"files": _core().featureplot(_completed(Settings.from_env(), query_id), genes=[gene] if gene else None)}
 
 
 @tool(server)
