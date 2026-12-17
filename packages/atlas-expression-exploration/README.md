@@ -12,7 +12,7 @@ Call `submit_query` with the following arguments, then pass the returned `query_
 
 This mode produces class and cell-type dot plots where the grouping is informative, a violin plot and a UMAP image. A single resolved marker produces aligned class and expression maps when class labels exist. A new panel on a row-oriented atlas triggers another count scan. An identical completed request reuses its outputs. Set `rerun` to `true` to recompute it. Figure-only requests have their own query IDs and outputs.
 
-For a per-cell `query.h5ad`, donor-aware tables, PDF exports or a report, omit `figures_only` or set it to `false`. Once completed, a full query supports the following tools.
+For a per-cell `query.h5ad`, donor-aware tables, PDF exports or a report, omit `figures_only` or set it to `false`. The Markdown report includes a quick marker table with the leading group or groups, detection, pooled CP10k and eligible donors. Undetected genes have their own entry. A full query supports the following tools.
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
@@ -69,3 +69,5 @@ The **standalone reference implementation** took 25.69 s and 0.91 GiB peak proce
 All fields in the full-query donor tables matched the validated standalone TSVs at their printed precision after aligning 470 major-class, 5,781 cell-type and 1,410 region-by-class rows. The figures-only and full runs both used all cells. These are single-run measurements. Network storage, CPU allocation, input encoding and panel size affect latency.
 
 Compared with the archived per-cell output, all 3,177,310 cell IDs, class/type/region/donor labels, UMAP coordinates, full-library totals and all 19,551,697 nonzero marker counts matched. The maximum absolute difference in normalized expression was 4.77 × 10⁻⁷.
+
+The 28-file Human Eye Cell Atlas study measures fresh requests across five eye regions, checks every selected count and compares reader and figure settings. [Human Eye Cell Atlas benchmark](benchmarks/human-eye-atlas.md)

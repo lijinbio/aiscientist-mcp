@@ -120,6 +120,7 @@ versioned on its own ([Semantic Versioning](https://semver.org/)) and released w
 - `submit_query(figures_only=true)` computes PNGs for an arbitrary marker panel from the atlas counts. Completed `query_status` responses return the figure paths and any skipped groupings.
 - `plot_featureplot(gene=...)` selects one resolved marker from a full query. A paired map aligns the dominant major class and the highest marker expression in each pixel.
 
+- Full reports start with a marker-by-marker summary showing leading groups, detection, pseudobulk CP10k and eligible donors. Ties and undetected genes are identified.
 - CELLxGENE RNA files use the raw count matrix and its matching feature names, stable IDs and automatic annotation roles. Ambiguous symbols return candidate feature IDs.
 
 ### Changed

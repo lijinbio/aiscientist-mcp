@@ -365,6 +365,30 @@ def md_table(df):
                      + ["| " + " | ".join(r) + " |" for r in rows])  # fmt: skip
 
 
+def marker_overview(table, group):
+    """One row per marker; include all tied groups and keep each group's statistics aligned."""
+    rows = []
+    for gene, values in table.groupby("gene", sort=False):
+        if not values["n_expressing"].any():
+            rows.append([gene, "No detection", "0", "0", "—"])
+            continue
+        top = values[values["rank_pseudobulk"] == 1]
+        rows.append(
+            [
+                gene,
+                ", ".join(top[group].astype(str)),
+                ", ".join(f"{v:.1f}" for v in top["pct_expressing"]),
+                ", ".join(f"{v:.3g}" for v in top["pseudobulk_cp10k"]),
+                ", ".join(str(int(v)) for v in top["n_donors"]),
+            ]
+        )
+    return md_table(
+        pd.DataFrame(
+            rows, columns=["Marker", f"Leading group ({group})", "Detected (%)", "Pseudobulk CP10k", "Eligible donors"]
+        )
+    )
+
+
 def report(qdir, min_donors=5, max_rows=20):
     """Short Markdown report from the tables and any figures present. Returns (path, text).
 
@@ -387,9 +411,20 @@ def report(qdir, min_donors=5, max_rows=20):
                   f"cell type ({typ}).", ""]  # fmt: skip
     elif not (d / "summary_region_class.tsv").is_file():
         lines += ["The atlas has no region column, so there is no region-by-class table.", ""]
+    lines += [
+        "## Marker summary",
+        "",
+        "Groups are ranked by pooled CP10k. Tied groups and their statistics appear in the same order.",
+        "",
+        marker_overview(main, grp),
+        "",
+    ]
     for g, t in main.groupby("gene", sort=False):
         t = t.sort_values("rank_pseudobulk")
         top = t.iloc[0]
+        if not t["n_expressing"].any():
+            lines += [f"## {g}", "", "No cells had a positive raw count for this marker.", ""]
+            continue
         said = (f"Highest in {top[grp]}: {top.pseudobulk_cp10k:.3g} pseudobulk CP10k, {top.pct_expressing:.1f}% of "
                 f"{top.n_cells:,} cells, detected in {top.frac_donors_detected:.0%} of {top.n_donors} donors")  # fmt: skip
         if len(t) > 1:
