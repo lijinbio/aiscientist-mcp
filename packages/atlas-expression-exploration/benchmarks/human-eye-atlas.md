@@ -40,15 +40,25 @@ from mcp import Client, StdioServerParameters
 
 genes = "GNAT1 PDE6A RHO ARR3 PDE6C GNAT2 PAX6 GAD1 GAD2 SLC6A9 TFAP2B VSX1 VSX2 NETO1 GRIK1 GRM6 TRPM1 SNCG NEFM RBPMS SLC17A6 ONECUT1 ONECUT2 SEPTIN4 PTN ISL1 LHX1 RLBP1 SLN VIM APOE HES1 GLUL GFAP AQP4 SLC1A3 BCAM ESAM GJA4 LRAT RPE RPE65 C1QA C1QB CD74 BEST1 TRPM3"
 
+
 async def measure(figures_only):
     out = tempfile.mkdtemp(prefix="eye-benchmark-")
-    env = dict(os.environ, ATLAS_H5AD=str(Path(sys.argv[1]).resolve()),
-               AISCI_DATA_DIR=out, AISCI_EXECUTOR="inline", ATLAS_OBS_COLS="auto",
-               ATLAS_WORKERS="8", ATLAS_BLOCK_NNZ="4000000",
-               ATLAS_EXPRESSION_BINS="512", ATLAS_GRID_SIZE="440")
-    server = StdioServerParameters(command=sys.executable, env=env,
-        args=["-m", "aiscientist_mcp.atlas_expression_exploration.server"])
+    env = dict(
+        os.environ,
+        ATLAS_H5AD=str(Path(sys.argv[1]).resolve()),
+        AISCI_DATA_DIR=out,
+        AISCI_EXECUTOR="inline",
+        ATLAS_OBS_COLS="auto",
+        ATLAS_WORKERS="8",
+        ATLAS_BLOCK_NNZ="4000000",
+        ATLAS_EXPRESSION_BINS="512",
+        ATLAS_GRID_SIZE="440",
+    )
+    server = StdioServerParameters(
+        command=sys.executable, env=env, args=["-m", "aiscientist_mcp.atlas_expression_exploration.server"]
+    )
     async with Client(server, raise_exceptions=True, read_timeout_seconds=3600) as client:
+
         async def call(tool, **args):
             reply = await client.call_tool(tool, args)
             assert not reply.is_error, reply.content
@@ -66,6 +76,7 @@ async def measure(figures_only):
             await call("plot_featureplot", query_id=qid, gene="RHO")
             await call("write_report", query_id=qid)
         print(out, qid)
+
 
 for figures_only in (True, False):
     asyncio.run(measure(figures_only))
