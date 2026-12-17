@@ -120,6 +120,8 @@ versioned on its own ([Semantic Versioning](https://semver.org/)) and released w
 - `submit_query(figures_only=true)` computes PNGs for an arbitrary marker panel from the atlas counts. Completed `query_status` responses return the figure paths and any skipped groupings.
 - `plot_featureplot(gene=...)` selects one resolved marker from a full query. A paired map aligns the dominant major class and the highest marker expression in each pixel.
 
+- CELLxGENE RNA files use the raw count matrix and its matching feature names, stable IDs and automatic annotation roles. Ambiguous symbols return candidate feature IDs.
+
 ### Changed
 
 - Stream requested genes together with full-library totals, use all cells for dot and violin summaries, and render UMAP features on a bounded grid. The violin density is a binned estimate. Donor-aware tables and per-cell query output remain available through a full query.

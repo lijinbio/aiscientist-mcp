@@ -51,9 +51,8 @@ def _read_block(g, r0, r1, cols, ncol):
     return totals, sub
 
 
-def read_csr(h5ad, cols, workers, block_nnz):
+def read_csr(h5ad, cols, workers, block_nnz, *, path="X"):
     library = layout = row_ptr = None
-    path = "X"
     with h5py.File(h5ad, "r") as f:
         g = f[path]
         n, ncol = map(int, g.attrs["shape"])

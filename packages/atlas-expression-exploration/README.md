@@ -35,18 +35,20 @@ For a per-cell `query.h5ad`, donor-aware tables, PDF exports or a report, omit `
 
 ## Configure the server
 
-The H5AD must have raw counts in `X`, its gene identifiers in the `var` index, annotated cells in `obs`, and `obsm["X_umap"]`. The reader handles dense, CSR and CSC matrices. For supported gzip-compressed CSR layouts it can build an accelerated reader using a C compiler and libdeflate from the Python environment. Other layouts use the streamed reader. The container includes the native dependencies.
+Author H5ADs use raw counts in `X`, gene identifiers in the `var` index, annotations in `obs` and coordinates in `obsm["X_umap"]`. For a CELLxGENE RNA H5AD with the official single-cell-curation schema reference, the server reads `raw/X` and its matching `raw/var` when present, or `X` and `var` otherwise. It uses `feature_name` for display. Stable IDs select individual features. A duplicated symbol such as MATR3 returns the candidate IDs. Full-query metadata and the completed figures-only response record the matrix path. The reader handles dense, CSR and CSC matrices. For supported gzip-compressed CSR layouts it can build an accelerated reader using a C compiler and libdeflate from the Python environment. Other layouts use the streamed reader. The container includes the native dependencies.
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `ATLAS_H5AD` | Atlas path when a call omits `atlas` | Set a path or pass `atlas` to the tool |
 | `ATLAS_HGNC` | HGNC complete set, downloaded when needed for resolution | `$AISCI_DATA_DIR/atlas-expression-exploration/hgnc_complete_set.txt` |
-| `ATLAS_OBS_COLS` | Class, cell type, region, donor, then optional extra columns. Leave class or region empty when absent, e.g. `,cell_type,,donorid`. | `majorclass,celltype,tissue,donor,sampleid` |
+| `ATLAS_OBS_COLS` | Class, cell type, region, donor, then optional extras. Leave class or region empty when absent. | `auto` uses the mapping below. |
 | `ATLAS_CLASS_ORDER` | Display order of major classes | `Rod,Cone,HC,BC,AC,RGC,MG,Astrocyte,Microglia,RPE` |
 | `ATLAS_TARGET_SUM`, `ATLAS_MIN_CELLS_DONOR` | Normalization target and minimum cells per donor/group | `10000`, `10` |
 | `ATLAS_WORKERS`, `ATLAS_BLOCK_NNZ` | Parallel CSR readers and target stored entries per block | Up to 8 available CPUs within affinity and Slurm allocation, `4000000` entries |
 | `ATLAS_GRID_SIZE`, `ATLAS_EXPRESSION_BINS` | Native square UMAP grid side and positive-expression bins. Higher values increase memory and display detail. | `440`, `512` |
 | `AISCI_SLURM` | Slurm submission options | `--cpus-per-task=8 --mem=16G --time=04:00:00` |
+
+With `ATLAS_OBS_COLS=auto`, author files use `majorclass,celltype,tissue,donor,sampleid`. For CELLxGENE files, the server uses `majorclass` when present, `author_cell_type` (otherwise `cell_type`), `Region` (otherwise `tissue` if present), and `donor_id`. A file with no major class uses cell type for its violin and an expression-only UMAP. Set explicit columns to use a published subclass annotation. In the Human Eye Cell Atlas mirror, choose one catalog dataset ID and version per request. Several subsets, assay collections and releases overlap.
 
 `AISCI_EXECUTOR=local` and `slurm` submit a background job. With `inline`, the submit call waits for job completion. See the [shared execution settings](../../README.md).
 

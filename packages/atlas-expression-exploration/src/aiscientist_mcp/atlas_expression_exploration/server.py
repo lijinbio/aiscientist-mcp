@@ -73,9 +73,7 @@ def _hgnc(cfg):
 def _resolve(cfg, atlas, genes):
     core = _core()
     names = _genes(genes)
-    symbols = core.read_var_names(atlas)
-    hgnc = None if all(g in symbols for g in names) else core.load_hgnc(_hgnc(cfg))
-    return core.resolve(names, symbols, hgnc)
+    return core.resolve_request(names, atlas, lambda: core.load_hgnc(_hgnc(cfg)))
 
 
 def _qdir(cfg, query_id):

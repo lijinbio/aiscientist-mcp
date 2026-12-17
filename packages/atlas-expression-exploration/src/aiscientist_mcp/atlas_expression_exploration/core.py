@@ -17,6 +17,8 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
+from .sources import count_source, feature_axis, obs_columns
+
 LEVELS = ("majorclass", "celltype", "region_class")
 # What a level groups by needs: majorclass the class column, region_class the region and class columns.
 NEEDS = {"majorclass": "class", "celltype": "cell type", "region_class": "class and region"}
@@ -28,27 +30,44 @@ log = logging.getLogger(__name__)
 def read_var_names(h5ad):
     """Gene names from `var` only, without loading the matrix."""
     with h5py.File(h5ad, "r") as f:
-        var = f["var"]
-        return pd.Index(ad.io.read_elem(var[var.attrs["_index"]])).astype(str)
+        _, var_path, mirror = count_source(f)
+        return feature_axis(f[var_path], mirror)[2]
+
+
+def resolve_request(names, h5ad, load_reference):
+    """Look up feature IDs and duplicated display symbols on the count matrix's axis."""
+    with h5py.File(h5ad, "r") as f:
+        _, var_path, mirror = count_source(f)
+        ids, symbols, keys = feature_axis(f[var_path], mirror)
+    return resolve(names, keys, load_reference, feature_ids=ids if mirror else None, symbols=symbols)
 
 
 def load_hgnc(path):
     return pd.read_csv(path, sep="\t", dtype=str, low_memory=False).fillna("")
 
 
-def resolve(names, atlas, hgnc):
-    """Map each query name to one atlas gene: exact, case-insensitive, then HGNC symbol/previous/alias/ID."""
+def resolve(names, atlas, hgnc, *, feature_ids=None, symbols=None):
+    """Resolve exact features, case-insensitive names and HGNC aliases to unambiguous count columns."""
     upper = {}
-    for g in atlas:
-        upper.setdefault(g.upper(), []).append(g)
+    for key, symbol in zip(atlas, atlas if symbols is None else symbols, strict=True):
+        upper.setdefault(str(symbol).upper(), []).append(key)
+    ids = {} if feature_ids is None else {i.upper(): g for i, g in zip(feature_ids, atlas, strict=True)}
     rows = []
     for q in names:
         hit, how, cand = "", "unresolved", ""
-        if q in upper.get(q.upper(), []):
+        matches = upper.get(q.upper(), [])
+        if q.upper() in ids:
+            hit = ids[q.upper()]
+            how = "exact" if hit == q else "feature_id"
+        elif q in matches:
             hit, how = q, "exact"
-        elif len(upper.get(q.upper(), [])) == 1:
-            hit, how = upper[q.upper()][0], "case_insensitive"
+        elif len(matches) == 1:
+            hit, how = matches[0], "case_insensitive"
+        elif matches:
+            how, cand = "ambiguous", ",".join(sorted(matches))
         else:
+            if callable(hgnc):
+                hgnc = hgnc()
             for method, col in [("hgnc_symbol", "symbol"), ("hgnc_previous", "prev_symbol"),
                                 ("hgnc_alias", "alias_symbol"), ("hgnc_id", "hgnc_id"),
                                 ("ensembl_id", "ensembl_gene_id")]:  # fmt: skip
@@ -58,7 +77,7 @@ def resolve(names, atlas, hgnc):
                 found = set()
                 for _, r in hgnc[m].iterrows():  # approved symbol, else a previous symbol the atlas uses
                     syms = [r.symbol] if r.symbol.upper() in upper else r.prev_symbol.split("|")
-                    found |= {upper[s.upper()][0] for s in syms if s and s.upper() in upper}
+                    found.update(key for sym in syms for key in upper.get(sym.upper(), []))
                 if len(found) == 1:
                     hit, how = found.pop(), method
                 elif found:
@@ -196,15 +215,20 @@ def extract(h5ad, genes, outdir, obs_cols, class_order, target_sum=1e4, min_cell
     """Keep query genes while summing full-library counts in bounded matrix chunks."""
     out = Path(outdir)
     out.mkdir(parents=True, exist_ok=True)
-    cls, typ, reg, donor, extra = obs_roles(obs_cols)
-    cols = list(dict.fromkeys(c for c in (cls, typ, reg, donor, *extra) if c))
     # Reading only named HDF5 elements also excludes unrelated raw/layers, which
     # an AnnData backed reader may still materialize before the matrix is sliced.
     with h5py.File(h5ad, "r") as handle:
+        matrix_path, var_path, mirror = count_source(handle)
+        cls, typ, reg, donor, extra = obs_roles(obs_columns(handle, obs_cols, mirror))
+        cols = list(dict.fromkeys(c for c in (cls, typ, reg, donor, *extra) if c))
         if figures_only:
             cols = list(dict.fromkeys(c for c in (cls, typ) if c))
         frame = handle["obs"]
-        var = ad.io.read_elem(handle["var"])
+        var = ad.io.read_elem(handle[var_path])
+        if mirror:
+            ids, _, var_keys = feature_axis(handle[var_path], True)
+            var["feature_id"] = ids
+            var.index = var_keys
         missing = sorted(set(cols) - set(frame))
         if missing:
             raise ValueError(f"atlas is missing observation columns {missing}; configure ATLAS_OBS_COLS")
@@ -216,7 +240,7 @@ def extract(h5ad, genes, outdir, obs_cols, class_order, target_sum=1e4, min_cell
         index_key = frame.attrs["_index"]
         obs = pd.DataFrame({col: ad.io.read_elem(frame[col]) for col in cols}, index=None)
         obs.index = pd.Index(ad.io.read_elem(frame[index_key]), name=None if index_key == "_index" else index_key)
-        encoded = handle["X"]
+        encoded = handle[matrix_path]
         kind = encoded.attrs.get("encoding-type", "array")
         coords = ad.io.read_elem(handle["obsm/X_umap"])
         if kind == "csc_matrix":
@@ -234,7 +258,7 @@ def extract(h5ad, genes, outdir, obs_cols, class_order, target_sum=1e4, min_cell
         from .reader import read_csr
         from .settings import reader_settings
 
-        selected, totals = read_csr(h5ad, indices, *reader_settings())
+        selected, totals = read_csr(h5ad, indices, *reader_settings(), path=matrix_path)
     selected.sum_duplicates()
     selected.eliminate_zeros()
     obs["total_counts"] = totals
@@ -275,14 +299,18 @@ def extract(h5ad, genes, outdir, obs_cols, class_order, target_sum=1e4, min_cell
     q.obs[typ] = pd.Categorical(q.obs[typ], types, ordered=True)
     q.uns["query"] = {"genes": list(genes), "class_col": cls, "type_col": typ, "region_col": reg,
                       "donor_col": donor, "target_sum": target_sum,
-                      "min_cells_donor": min_cells_donor, "source": str(h5ad)}  # fmt: skip
+                      "min_cells_donor": min_cells_donor, "source": str(h5ad), "counts_path": matrix_path}  # fmt: skip
     if figures_only:
         from aiscientist_mcp.common.jobs import write_json
 
         from .plots import plot_query
 
         files, skipped = plot_query(q, out, ("dotplot", "violin", "featureplot"), formats=("png",))
-        write_json(out, "figures.json", {"files": files, "skipped": skipped})
+        write_json(
+            out,
+            "figures.json",
+            {"files": files, "skipped": skipped, "counts_path": matrix_path, "class_col": cls, "type_col": typ},
+        )
         return
     q.write_h5ad(out / "query.h5ad")
     q.X = q.X.tocsc()
